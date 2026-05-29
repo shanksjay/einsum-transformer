@@ -10,6 +10,13 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from safetensors.numpy import load_file
 from safetensors import safe_open
+
+try:
+    import cupy as cp
+    HAS_CUPY = True
+except ImportError:
+    HAS_CUPY = False
+
 try:
     import ml_dtypes
 except ImportError:
@@ -53,11 +60,30 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     and improve stability. Supports parallel dispatch for chunks.
 
     a: [..., K]
-    b: [K, N]
+    b: [..., K, N]
     Output: [..., N]
-    backend: "auto", "mlx", "numba", "numpy"
+    backend: "auto", "mlx", "numba", "numpy", "cupy"
     out: Optional output array (only used if shapes match)
     """
+    # Auto GPU Path: If CuPy is requested or inputs are already on CuPy
+    if backend == "cupy" and not HAS_CUPY:
+        print("[WARNING] CuPy backend requested but not available. Falling back to numpy/auto.")
+        backend = "auto"
+
+    if backend == "cupy" or (backend == "auto" and HAS_CUPY and hasattr(a, 'get')):
+        if not hasattr(a, 'get'): a = cp.array(a)
+        if not hasattr(b, 'get'): b = cp.array(b)
+        if out is not None:
+            if hasattr(out, 'get'):
+                cp.matmul(a, b, out=out)
+                return out
+            else:
+                res = cp.matmul(a, b)
+                res.get(out=out)
+                return out
+        else:
+            return cp.matmul(a, b)
+
     # Force backend if specified
     if backend == "mlx" and HAS_MLX:
         if not isinstance(a, mx.array): a = mx.array(a)
@@ -73,17 +99,101 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     if block_size is None:
         block_size = _get_platform_block_size()
 
+    # Determine shapes
     a_shape = a.shape
+    b_shape = b.shape
     K = a_shape[-1]
+    N = b_shape[-1]
+
+    # Handle batched b
+    if b.ndim > 2:
+        try:
+            # Broadcast shapes (excluding the last two dims for matrix mult)
+            # This follows standard np.matmul broadcasting rules
+            batch_shape = np.broadcast_shapes(a_shape[:-2] if a.ndim > 1 else (), b_shape[:-2])
+        except ValueError:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        # If a is 1D, fallback to native matmul as broadcasting with out is tricky
+        if a.ndim == 1:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        out_shape = list(batch_shape) + [a_shape[-2], N]
+        M_inner = a_shape[-2]
+
+        total_ops = float(np.prod(batch_shape)) * M_inner * K * N
+        use_parallel = executor is not None and total_ops > 1.5e8
+
+        # Disable parallelization for small total batch/M as BLAS is faster
+        if float(np.prod(batch_shape)) * M_inner < 32:
+            use_parallel = False
+
+        if not use_parallel and total_ops < 2e8:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        # We will flatten the batch dimensions to iterate over them
+        B_total = int(np.prod(batch_shape))
+
+        # Broadcast a and b to the full batch shape before flattening
+        # Using broadcast_to creates a view
+        try:
+            a_bcast = np.broadcast_to(a, list(batch_shape) + [M_inner, K])
+            b_bcast = np.broadcast_to(b, list(batch_shape) + [K, N])
+            a_flat_batch = a_bcast.reshape((B_total, M_inner, K))
+            b_flat_batch = b_bcast.reshape((B_total, K, N))
+        except ValueError:
+            # Fallback if reshape fails
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        if out is not None and out.shape == tuple(out_shape):
+            res = out
+        else:
+            res = np.empty(out_shape, dtype=np.result_type(a, b))
+
+        try:
+            res_flat_batch = res.reshape((B_total, M_inner, N))
+        except ValueError:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        def compute_batch_chunk(start_b, end_b):
+            with np.errstate(all='ignore'):
+                np.matmul(a_flat_batch[start_b:end_b], b_flat_batch[start_b:end_b], out=res_flat_batch[start_b:end_b])
+
+        if use_parallel:
+            futures = []
+            # Calculate optimal chunk size (e.g. split into 4 * num_workers)
+            num_workers = executor._max_workers if hasattr(executor, '_max_workers') else os.cpu_count() or 4
+            chunk_size = max(1, B_total // (num_workers * 4))
+
+            for i in range(0, B_total, chunk_size):
+                end_idx = min(i + chunk_size, B_total)
+                futures.append(executor.submit(compute_batch_chunk, i, end_idx))
+
+            for f in as_completed(futures):
+                f.result()
+        else:
+            compute_batch_chunk(0, B_total)
+
+        # Ensure result is correctly copied if res_flat_batch was not a view of out
+        try:
+            if not np.shares_memory(res, res_flat_batch):
+                np.copyto(res, res_flat_batch.reshape(res.shape))
+        except:
+            pass
+
+        try:
+            return res.reshape(out_shape)
+        except ValueError:
+             with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
     # Calculate M (product of leading dimensions of a)
     M = int(np.prod(a_shape[:-1]))
-    N = b.shape[-1]
-
-    # Fallback to standard matmul if b is not 2D (batched matmul)
-    # The current tiling implementation assumes b is [K, N] and broadcasts a over it.
-    if b.ndim > 2:
-        with np.errstate(all='ignore'):
-            return np.matmul(a, b, out=out)
 
     # Heuristic: Parallelize if total work > threshold
     # Increased threshold to 1.5e8 (150M ops) to avoid thread overhead for medium sizes
@@ -111,12 +221,16 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     out_shape = list(a_shape)
     out_shape[-1] = N
 
-    if out is not None and out.shape == tuple(out_shape) and out.dtype == a.dtype:
+    if out is not None and out.shape == tuple(out_shape): # removed out.dtype == a.dtype as it might be different, let np handle it or cast
         res = out
     else:
-        res = np.empty(out_shape, dtype=a.dtype)
+        res = np.empty(out_shape, dtype=np.result_type(a, b))
 
-    res_flat = res.reshape(M, N)
+    try:
+        res_flat = res.reshape(M, N)
+    except ValueError:
+        with np.errstate(all='ignore'):
+            return np.matmul(a, b, out=out)
 
     use_numba = (backend == "numba" and HAS_NUMBA) or (backend == "auto" and HAS_NUMBA)
 
@@ -152,6 +266,13 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
                 for j in range(0, N, block_size):
                     n_end = min(j + block_size, N)
                     compute_block(i, m_end, j, n_end)
+
+    # Check memory sharing and copy if needed
+    try:
+        if not np.shares_memory(res, res_flat):
+            np.copyto(res, res_flat.reshape(res.shape))
+    except:
+        pass
 
     return res
 
