@@ -11,6 +11,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from safetensors.numpy import load_file
 from safetensors import safe_open
 try:
+    import cupy as cp
+    HAS_CUPY = True
+except ImportError:
+    HAS_CUPY = False
+
+try:
     import ml_dtypes
 except ImportError:
     ml_dtypes = None
@@ -59,6 +65,25 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     out: Optional output array (only used if shapes match)
     """
     # Force backend if specified
+    if backend == "cupy" and not HAS_CUPY:
+        print("[WARNING] backend='cupy' requested but cupy is not installed. Falling back to 'auto'.")
+        backend = "auto"
+
+    is_cupy = HAS_CUPY and (hasattr(a, 'get') or hasattr(b, 'get'))
+    if backend == "cupy" or (backend == "auto" and is_cupy):
+        if not hasattr(a, 'get'): a = cp.array(a)
+        if not hasattr(b, 'get'): b = cp.array(b)
+
+        if out is not None:
+            if hasattr(out, 'get'):
+                cp.matmul(a, b, out=out)
+                return out
+            else:
+                res = cp.matmul(a, b)
+                res.get(out=out)
+                return out
+        return cp.matmul(a, b)
+
     if backend == "mlx" and HAS_MLX:
         if not isinstance(a, mx.array): a = mx.array(a)
         if not isinstance(b, mx.array): b = mx.array(b)
@@ -79,11 +104,84 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     M = int(np.prod(a_shape[:-1]))
     N = b.shape[-1]
 
-    # Fallback to standard matmul if b is not 2D (batched matmul)
-    # The current tiling implementation assumes b is [K, N] and broadcasts a over it.
+    # Handle batched matmul (b.ndim > 2)
     if b.ndim > 2:
-        with np.errstate(all='ignore'):
-            return np.matmul(a, b, out=out)
+        # Fallback if 1D or no executor
+        if a.ndim == 1 or executor is None:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        a_batch = a.shape[:-2] if a.ndim > 2 else ()
+        b_batch = b.shape[:-2]
+
+        try:
+            batch_shape = np.broadcast_shapes(a_batch, b_batch)
+        except ValueError:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        # If both are batched but have mismatched batch dims, fallback
+        if a.ndim > 2 and a_batch != b_batch:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        M_inner = a.shape[-2]
+        K_inner = a.shape[-1]
+        N_inner = b.shape[-1]
+
+        B_total = int(np.prod(batch_shape))
+        if float(B_total) * M_inner < 32:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        out_shape = list(batch_shape) + [M_inner, N_inner]
+
+        # Allocate or use provided output buffer
+        # result_type used for compatibility
+        out_dtype = np.result_type(a, b)
+        if out is not None and out.shape == tuple(out_shape) and out.dtype == out_dtype:
+            res = out
+        else:
+            res = np.empty(out_shape, dtype=out_dtype)
+
+        a_bcast = np.broadcast_to(a, list(batch_shape) + [M_inner, K_inner])
+        b_bcast = np.broadcast_to(b, list(batch_shape) + [K_inner, N_inner])
+
+        # Flatten the batch dimensions
+        a_flat = a_bcast.reshape(B_total, M_inner, K_inner)
+        b_flat = b_bcast.reshape(B_total, K_inner, N_inner)
+
+        try:
+            res_flat = res.reshape(B_total, M_inner, N_inner)
+        except ValueError:
+            # Fallback if non-contiguous
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        num_workers = executor._max_workers if hasattr(executor, '_max_workers') else (os.cpu_count() or 4)
+        chunk_size = max(1, (B_total + num_workers - 1) // num_workers)
+
+        def compute_batch_chunk(start, end):
+            with np.errstate(all='ignore'):
+                np.matmul(
+                    a_flat[start:end, ...],
+                    b_flat[start:end, ...],
+                    out=res_flat[start:end, ...]
+                )
+
+        futures = []
+        for i in range(0, B_total, chunk_size):
+            end = min(i + chunk_size, B_total)
+            futures.append(executor.submit(compute_batch_chunk, i, end))
+
+        for f in as_completed(futures):
+            f.result()
+
+        # Check if we need to copy back
+        if not np.shares_memory(res, res_flat):
+            np.copyto(res, res_flat.reshape(res.shape))
+
+        return res
 
     # Heuristic: Parallelize if total work > threshold
     # Increased threshold to 1.5e8 (150M ops) to avoid thread overhead for medium sizes
