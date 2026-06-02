@@ -16,6 +16,12 @@ except ImportError:
     ml_dtypes = None
 
 try:
+    import cupy as cp
+    HAS_CUPY = True
+except ImportError:
+    HAS_CUPY = False
+
+try:
     import mlx.core as mx
     HAS_MLX = True
 except ImportError:
@@ -55,7 +61,7 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     a: [..., K]
     b: [K, N]
     Output: [..., N]
-    backend: "auto", "mlx", "numba", "numpy"
+    backend: "auto", "mlx", "numba", "numpy", "cupy"
     out: Optional output array (only used if shapes match)
     """
     # Force backend if specified
@@ -64,26 +70,130 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
         if not isinstance(b, mx.array): b = mx.array(b)
         return mx.matmul(a, b)
 
+    if backend == "cupy":
+        if not HAS_CUPY:
+            print("[WARNING] backend='cupy' requested but CuPy is not installed. Falling back to auto.")
+            backend = "auto"
+        else:
+            if not isinstance(a, cp.ndarray): a = cp.asarray(a)
+            if not isinstance(b, cp.ndarray): b = cp.asarray(b)
+            if out is not None:
+                if not isinstance(out, cp.ndarray):
+                    res = cp.matmul(a, b)
+                    return res.get(out=out)
+                else:
+                    return cp.matmul(a, b, out=out)
+            return cp.matmul(a, b)
+
     # Auto GPU Path: If MLX is available and inputs are on GPU (or we want to use it), use it directly
     if (backend == "auto" and HAS_MLX) and (isinstance(a, mx.array) or isinstance(b, mx.array)):
         if not isinstance(a, mx.array): a = mx.array(a)
         if not isinstance(b, mx.array): b = mx.array(b)
         return mx.matmul(a, b)
 
+    # Auto GPU Path: If CuPy is available and inputs are on GPU
+    if (backend == "auto" and HAS_CUPY) and (hasattr(a, 'get') or hasattr(b, 'get')):
+        if not hasattr(a, 'get'): a = cp.asarray(a)
+        if not hasattr(b, 'get'): b = cp.asarray(b)
+        if out is not None:
+            if not hasattr(out, 'get'):
+                res = cp.matmul(a, b)
+                return res.get(out=out)
+            else:
+                return cp.matmul(a, b, out=out)
+        return cp.matmul(a, b)
+
     if block_size is None:
         block_size = _get_platform_block_size()
 
     a_shape = a.shape
+    b_shape = b.shape
     K = a_shape[-1]
     # Calculate M (product of leading dimensions of a)
     M = int(np.prod(a_shape[:-1]))
     N = b.shape[-1]
 
-    # Fallback to standard matmul if b is not 2D (batched matmul)
-    # The current tiling implementation assumes b is [K, N] and broadcasts a over it.
+    # Handle batched matmul (b is not 2D) with parallel chunking
     if b.ndim > 2:
-        with np.errstate(all='ignore'):
-            return np.matmul(a, b, out=out)
+        if a.ndim == 1:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        try:
+            out_shape = list(np.broadcast_shapes(a_shape[:-2], b_shape[:-2]))
+            out_shape.append(a_shape[-2])
+            out_shape.append(b_shape[-1])
+        except (ValueError, AttributeError):
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        M_inner = a_shape[-2]
+        N_inner = b_shape[-1]
+        batch_shape = out_shape[:-2]
+        B_total = int(np.prod(batch_shape))
+
+        # Serial fallback for small total operations
+        # Heuristic: Batched total work < threshold
+        total_ops = float(B_total) * M_inner * K * N_inner
+        if total_ops < 1.5e8 or executor is None:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        # Broadcast and flatten inputs into chunks over batched dims
+        try:
+            # We must be careful not to trigger massive copies. If broadcast + reshape fails
+            # or causes memory error (e.g., non-contiguous), we fallback.
+            # Using reshape with -1 usually requires contiguity, which might trigger a copy if broadcasted.
+            # For simplicity, if batch dims don't exactly match the required shape, fallback.
+            if a_shape[:-2] != tuple(batch_shape):
+                a_flat_batch = np.broadcast_to(a, tuple(batch_shape) + (M_inner, K)).reshape((B_total, M_inner, K))
+            else:
+                a_flat_batch = a.reshape((B_total, M_inner, K))
+
+            if b_shape[:-2] != tuple(batch_shape):
+                b_flat_batch = np.broadcast_to(b, tuple(batch_shape) + (K, N_inner)).reshape((B_total, K, N_inner))
+            else:
+                b_flat_batch = b.reshape((B_total, K, N_inner))
+        except Exception:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        dtype = np.result_type(a, b)
+        if out is not None and out.shape == tuple(out_shape) and out.dtype == dtype:
+            res = out
+        else:
+            res = np.empty(out_shape, dtype=dtype)
+
+        try:
+            res_reshaped = res.reshape((B_total, M_inner, N_inner))
+        except ValueError:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        num_workers = executor._max_workers if hasattr(executor, '_max_workers') else 4
+        chunk_size = max(1, B_total // num_workers)
+
+        def compute_batch_chunk(start, end):
+            with np.errstate(all='ignore'):
+                np.matmul(
+                    a_flat_batch[start:end],
+                    b_flat_batch[start:end],
+                    out=res_reshaped[start:end]
+                )
+
+        futures = []
+        for i in range(0, B_total, chunk_size):
+            end = min(i + chunk_size, B_total)
+            futures.append(executor.submit(compute_batch_chunk, i, end))
+
+        # Iterate directly to catch exceptions correctly without blocking cancellation
+        for f in futures:
+            f.result()
+
+        if not np.shares_memory(res, res_reshaped):
+            np.copyto(res, res_reshaped.reshape(res.shape))
+
+        return res
 
     # Heuristic: Parallelize if total work > threshold
     # Increased threshold to 1.5e8 (150M ops) to avoid thread overhead for medium sizes
