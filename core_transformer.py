@@ -79,11 +79,68 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     M = int(np.prod(a_shape[:-1]))
     N = b.shape[-1]
 
-    # Fallback to standard matmul if b is not 2D (batched matmul)
-    # The current tiling implementation assumes b is [K, N] and broadcasts a over it.
+    # Parallelize batched matmul if b.ndim > 2
     if b.ndim > 2:
-        with np.errstate(all='ignore'):
-            return np.matmul(a, b, out=out)
+        if a.ndim == 1:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        try:
+            batch_shape = np.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+        except ValueError:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        M_inner = a.shape[-2]
+        K = a.shape[-1]
+        N_inner = b.shape[-1]
+        B_total = int(np.prod(batch_shape))
+        total_ops = float(B_total) * M_inner * K * N_inner
+
+        # Heuristic: Parallelize if total work > threshold
+        use_parallel = executor is not None and total_ops > 1.5e8
+
+        if not use_parallel:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        out_shape = tuple(list(batch_shape) + [M_inner, N_inner])
+        out_dtype = np.result_type(a, b)
+
+        if out is not None and out.shape == out_shape and out.dtype == out_dtype:
+            res = out
+        else:
+            res = np.empty(out_shape, dtype=out_dtype)
+
+        try:
+            a_broadcast = np.broadcast_to(a, tuple(list(batch_shape) + [M_inner, K]))
+            b_broadcast = np.broadcast_to(b, tuple(list(batch_shape) + [K, N_inner]))
+            a_flat = a_broadcast.reshape(B_total, M_inner, K)
+            b_flat = b_broadcast.reshape(B_total, K, N_inner)
+            res_flat = res.reshape(B_total, M_inner, N_inner)
+        except (ValueError, AttributeError):
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        def compute_batch_chunk(start, end):
+            with np.errstate(all='ignore'):
+                np.matmul(a_flat[start:end], b_flat[start:end], out=res_flat[start:end])
+
+        num_workers = os.cpu_count() or 4
+        chunk_size = max(1, (B_total + num_workers - 1) // num_workers)
+
+        futures = []
+        for i in range(0, B_total, chunk_size):
+            end = min(i + chunk_size, B_total)
+            futures.append(executor.submit(compute_batch_chunk, i, end))
+
+        for f in futures:
+            f.result()
+
+        if not np.shares_memory(res, res_flat):
+            np.copyto(res, res_flat.reshape(res.shape))
+
+        return res
 
     # Heuristic: Parallelize if total work > threshold
     # Increased threshold to 1.5e8 (150M ops) to avoid thread overhead for medium sizes
