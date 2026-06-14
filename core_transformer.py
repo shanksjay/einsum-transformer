@@ -11,6 +11,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from safetensors.numpy import load_file
 from safetensors import safe_open
 try:
+    import cupy as cp
+    HAS_CUPY = True
+except ImportError:
+    cp = None
+    HAS_CUPY = False
+
+try:
     import ml_dtypes
 except ImportError:
     ml_dtypes = None
@@ -55,9 +62,42 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     a: [..., K]
     b: [K, N]
     Output: [..., N]
-    backend: "auto", "mlx", "numba", "numpy"
+    backend: "auto", "mlx", "cupy", "numba", "numpy"
     out: Optional output array (only used if shapes match)
     """
+    # CuPy GPU Path
+    if backend == "cupy":
+        if not HAS_CUPY:
+            print("[WARNING] backend='cupy' requested but CuPy is not installed. Falling back to 'auto'.")
+            backend = "auto"
+        else:
+            a_cp = a if hasattr(a, "get") else cp.asarray(a)
+            b_cp = b if hasattr(b, "get") else cp.asarray(b)
+            if out is not None:
+                if hasattr(out, "get"):
+                    cp.matmul(a_cp, b_cp, out=out)
+                    return out
+                else:
+                    res_cp = cp.matmul(a_cp, b_cp)
+                    res_cp.get(out=out)
+                    return out
+            else:
+                return cp.matmul(a_cp, b_cp)
+
+    if backend == "auto" and HAS_CUPY and (hasattr(a, "get") or hasattr(b, "get")):
+        a_cp = a if hasattr(a, "get") else cp.asarray(a)
+        b_cp = b if hasattr(b, "get") else cp.asarray(b)
+        if out is not None:
+            if hasattr(out, "get"):
+                cp.matmul(a_cp, b_cp, out=out)
+                return out
+            else:
+                res_cp = cp.matmul(a_cp, b_cp)
+                res_cp.get(out=out)
+                return out
+        else:
+            return cp.matmul(a_cp, b_cp)
+
     # Force backend if specified
     if backend == "mlx" and HAS_MLX:
         if not isinstance(a, mx.array): a = mx.array(a)
@@ -79,11 +119,64 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     M = int(np.prod(a_shape[:-1]))
     N = b.shape[-1]
 
-    # Fallback to standard matmul if b is not 2D (batched matmul)
-    # The current tiling implementation assumes b is [K, N] and broadcasts a over it.
+    # Batched inputs (b.ndim > 2) handling
     if b.ndim > 2:
-        with np.errstate(all='ignore'):
-            return np.matmul(a, b, out=out)
+        if a.ndim == 1:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        try:
+            batch_shape = np.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+            M_inner, K_inner = a.shape[-2:]
+            K_b, N_inner = b.shape[-2:]
+
+            out_shape = batch_shape + (M_inner, N_inner)
+            B_total = int(np.prod(batch_shape))
+
+            total_ops = float(B_total) * M_inner * K_inner * N_inner
+            use_parallel = executor is not None and total_ops > 1.5e8
+
+            if not use_parallel:
+                with np.errstate(all='ignore'):
+                    return np.matmul(a, b, out=out)
+
+            res_dtype = np.result_type(a, b)
+            if out is not None and out.shape == out_shape and out.dtype == res_dtype:
+                res = out
+            else:
+                res = np.empty(out_shape, dtype=res_dtype)
+
+            a_flat_batch = np.broadcast_to(a, batch_shape + (M_inner, K_inner)).reshape(B_total, M_inner, K_inner)
+            b_flat_batch = np.broadcast_to(b, batch_shape + (K_inner, N_inner)).reshape(B_total, K_inner, N_inner)
+            res_flat_batch = res.reshape(B_total, M_inner, N_inner)
+
+            def compute_batch_chunk(b_start, b_end):
+                with np.errstate(all='ignore'):
+                    np.matmul(
+                        a_flat_batch[b_start:b_end],
+                        b_flat_batch[b_start:b_end],
+                        out=res_flat_batch[b_start:b_end]
+                    )
+
+            workers = getattr(executor, '_max_workers', os.cpu_count() or 4)
+            chunk_size = max(1, (B_total + workers - 1) // workers)
+
+            futures = []
+            for i in range(0, B_total, chunk_size):
+                b_end = min(i + chunk_size, B_total)
+                futures.append(executor.submit(compute_batch_chunk, i, b_end))
+
+            for f in futures:
+                f.result()
+
+            if not np.shares_memory(res, res_flat_batch):
+                np.copyto(res, res_flat_batch.reshape(res.shape))
+
+            return res
+
+        except (ValueError, AttributeError):
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
 
     # Heuristic: Parallelize if total work > threshold
     # Increased threshold to 1.5e8 (150M ops) to avoid thread overhead for medium sizes
@@ -111,10 +204,11 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     out_shape = list(a_shape)
     out_shape[-1] = N
 
-    if out is not None and out.shape == tuple(out_shape) and out.dtype == a.dtype:
+    res_dtype = np.result_type(a, b)
+    if out is not None and out.shape == tuple(out_shape) and out.dtype == res_dtype:
         res = out
     else:
-        res = np.empty(out_shape, dtype=a.dtype)
+        res = np.empty(out_shape, dtype=res_dtype)
 
     res_flat = res.reshape(M, N)
 
@@ -152,6 +246,9 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
                 for j in range(0, N, block_size):
                     n_end = min(j + block_size, N)
                     compute_block(i, m_end, j, n_end)
+
+    if not np.shares_memory(res, res_flat):
+        np.copyto(res, res_flat.reshape(res.shape))
 
     return res
 
