@@ -16,6 +16,13 @@ except ImportError:
     ml_dtypes = None
 
 try:
+    import cupy as cp
+    HAS_CUPY = True
+except ImportError:
+    cp = None
+    HAS_CUPY = False
+
+try:
     import mlx.core as mx
     HAS_MLX = True
 except ImportError:
@@ -55,9 +62,39 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     a: [..., K]
     b: [K, N]
     Output: [..., N]
-    backend: "auto", "mlx", "numba", "numpy"
+    backend: "auto", "cupy", "mlx", "numba", "numpy"
     out: Optional output array (only used if shapes match)
     """
+    if backend == "cupy" and not HAS_CUPY:
+        print("[WARNING] backend='cupy' requested but cupy is not installed. Falling back to 'auto'.")
+        backend = "auto"
+
+    # Force CuPy backend if specified
+    if backend == "cupy" and HAS_CUPY:
+        if not hasattr(a, 'get'): a = cp.asarray(a)
+        if not hasattr(b, 'get'): b = cp.asarray(b)
+        if out is not None:
+            if hasattr(out, 'get'):
+                return cp.matmul(a, b, out=out)
+            else:
+                res = cp.matmul(a, b)
+                res.get(out=out)
+                return out
+        return cp.matmul(a, b)
+
+    # Auto CuPy Path
+    if (backend == "auto" and HAS_CUPY) and (hasattr(a, 'get') or hasattr(b, 'get')):
+        if not hasattr(a, 'get'): a = cp.asarray(a)
+        if not hasattr(b, 'get'): b = cp.asarray(b)
+        if out is not None:
+            if hasattr(out, 'get'):
+                return cp.matmul(a, b, out=out)
+            else:
+                res = cp.matmul(a, b)
+                res.get(out=out)
+                return out
+        return cp.matmul(a, b)
+
     # Force backend if specified
     if backend == "mlx" and HAS_MLX:
         if not isinstance(a, mx.array): a = mx.array(a)
@@ -82,8 +119,64 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     # Fallback to standard matmul if b is not 2D (batched matmul)
     # The current tiling implementation assumes b is [K, N] and broadcasts a over it.
     if b.ndim > 2:
-        with np.errstate(all='ignore'):
-            return np.matmul(a, b, out=out)
+        if a.ndim == 1:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        batch_shape = np.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+        M_inner, N_inner = a.shape[-2], b.shape[-1]
+        out_shape = tuple(batch_shape) + (M_inner, N_inner)
+        B_total = int(np.prod(batch_shape))
+
+        total_ops = float(B_total) * M_inner * K * N_inner
+        use_parallel = executor is not None and total_ops > 1.5e8
+
+        if not use_parallel:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        try:
+            a_b = np.broadcast_to(a, tuple(batch_shape) + (M_inner, K))
+            b_b = np.broadcast_to(b, tuple(batch_shape) + (K, N_inner))
+
+            a_flat_batch = a_b.reshape(B_total, M_inner, K)
+            b_flat_batch = b_b.reshape(B_total, K, N_inner)
+        except ValueError:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        if out is not None and out.shape == out_shape and out.dtype == np.result_type(a, b):
+            res = out
+        else:
+            res = np.empty(out_shape, dtype=np.result_type(a, b))
+
+        res_flat_batch = res.reshape(B_total, M_inner, N_inner)
+
+        def compute_batch_chunk(start_idx, end_idx):
+            for i in range(start_idx, end_idx):
+                try:
+                    np.matmul(a_flat_batch[i], b_flat_batch[i], out=res_flat_batch[i])
+                except (ValueError, AttributeError):
+                    res_flat_batch[i] = np.matmul(a_flat_batch[i], b_flat_batch[i])
+
+        num_workers = executor._max_workers if hasattr(executor, '_max_workers') else os.cpu_count() or 4
+        chunk_size = max(1, B_total // num_workers)
+
+        futures = []
+        for i in range(0, B_total, chunk_size):
+            end_idx = min(i + chunk_size, B_total)
+            futures.append(executor.submit(compute_batch_chunk, i, end_idx))
+
+        for f in futures:
+            f.result()
+
+        try:
+            if out is not None and out is not res:
+                np.copyto(out, res.reshape(out_shape))
+            return res.reshape(out_shape)
+        except (ValueError, AttributeError):
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
 
     # Heuristic: Parallelize if total work > threshold
     # Increased threshold to 1.5e8 (150M ops) to avoid thread overhead for medium sizes
