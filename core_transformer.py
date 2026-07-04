@@ -80,8 +80,71 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     N = b.shape[-1]
 
     # Fallback to standard matmul if b is not 2D (batched matmul)
-    # The current tiling implementation assumes b is [K, N] and broadcasts a over it.
     if b.ndim > 2:
+        if executor is not None:
+            if a.ndim == 1:
+                with np.errstate(all='ignore'):
+                    return np.matmul(a, b, out=out)
+
+            # Align batch shapes
+            batch_shape = np.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+            a_bcast = np.broadcast_to(a, batch_shape + a.shape[-2:])
+            b_bcast = np.broadcast_to(b, batch_shape + b.shape[-2:])
+
+            B = int(np.prod(batch_shape))
+            M_inner = a_bcast.shape[-2]
+            K_inner = a_bcast.shape[-1]
+            N_inner = b_bcast.shape[-1]
+
+            out_shape = batch_shape + (M_inner, N_inner)
+            out_dtype = np.result_type(a, b)
+
+            if out is not None and out.shape == tuple(out_shape) and out.dtype == out_dtype:
+                res = out
+            else:
+                res = np.empty(out_shape, dtype=out_dtype)
+
+            a_flat = a_bcast.reshape(B, M_inner, K_inner)
+            b_flat = b_bcast.reshape(B, K_inner, N_inner)
+            res_flat = res.reshape(B, M_inner, N_inner)
+
+            def compute_batch_chunk(start_idx, end_idx):
+                with np.errstate(all='ignore'):
+                    try:
+                        np.matmul(
+                            a_flat[start_idx:end_idx],
+                            b_flat[start_idx:end_idx],
+                            out=res_flat[start_idx:end_idx]
+                        )
+                    except ValueError:
+                        chunk_res = np.matmul(
+                            a_flat[start_idx:end_idx],
+                            b_flat[start_idx:end_idx]
+                        )
+                        np.copyto(res_flat[start_idx:end_idx], chunk_res)
+
+            num_workers = getattr(executor, '_max_workers', 4)
+            chunk_size = max(1, B // num_workers)
+
+            futures = []
+            for i in range(0, B, chunk_size):
+                end_i = min(i + chunk_size, B)
+                futures.append(executor.submit(compute_batch_chunk, i, end_i))
+
+
+            for f in futures:
+                f.result()
+
+
+            try:
+                res = res_flat.reshape(out_shape)
+                if out is not None and res is not out:
+                    np.copyto(out, res)
+                return res
+            except (ValueError, AttributeError):
+                with np.errstate(all='ignore'):
+                    return np.matmul(a, b, out=out)
+
         with np.errstate(all='ignore'):
             return np.matmul(a, b, out=out)
 
@@ -145,6 +208,7 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
             # Wait for all tasks to complete
             for f in as_completed(futures):
                 f.result()
+
         else:
             # Serial execution
             for i in range(0, M, block_size):
