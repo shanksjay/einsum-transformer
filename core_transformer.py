@@ -16,6 +16,13 @@ except ImportError:
     ml_dtypes = None
 
 try:
+    import cupy as cp
+    HAS_CUPY = True
+except ImportError:
+    HAS_CUPY = False
+    cp = None
+
+try:
     import mlx.core as mx
     HAS_MLX = True
 except ImportError:
@@ -55,9 +62,35 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     a: [..., K]
     b: [K, N]
     Output: [..., N]
-    backend: "auto", "mlx", "numba", "numpy"
+    backend: "auto", "cupy", "mlx", "numba", "numpy"
     out: Optional output array (only used if shapes match)
     """
+    if backend == "cupy" and not HAS_CUPY:
+        import warnings
+        warnings.warn("CuPy backend requested but CuPy is not available. Falling back to auto.")
+        backend = "auto"
+
+    if backend == "auto" and HAS_CUPY:
+        is_a_gpu = hasattr(a, 'get')
+        is_b_gpu = hasattr(b, 'get')
+        if is_a_gpu or is_b_gpu:
+            if not is_a_gpu: a = cp.asarray(a)
+            if not is_b_gpu: b = cp.asarray(b)
+            backend = "cupy"
+
+    if backend == "cupy" and HAS_CUPY:
+        if not hasattr(a, 'get'): a = cp.asarray(a)
+        if not hasattr(b, 'get'): b = cp.asarray(b)
+        if out is not None:
+            if hasattr(out, 'get'):
+                return cp.matmul(a, b, out=out)
+            else:
+                res = cp.matmul(a, b)
+                res.get(out=out)
+                return out
+        else:
+            return cp.matmul(a, b)
+
     # Force backend if specified
     if backend == "mlx" and HAS_MLX:
         if not isinstance(a, mx.array): a = mx.array(a)
@@ -80,10 +113,64 @@ def tiled_matmul(a, b, block_size=None, executor=None, backend="auto", out=None)
     N = b.shape[-1]
 
     # Fallback to standard matmul if b is not 2D (batched matmul)
-    # The current tiling implementation assumes b is [K, N] and broadcasts a over it.
     if b.ndim > 2:
-        with np.errstate(all='ignore'):
-            return np.matmul(a, b, out=out)
+        if a.ndim == 1:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        # Parallel Batched Matmul over B_total
+        total_ops = float(np.prod(a.shape[:-1])) * a.shape[-1] * b.shape[-1]
+        use_parallel = executor is not None and total_ops > 1.5e8
+
+        if not use_parallel:
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
+
+        try:
+            batch_shape = np.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+            M_inner, K_inner = a.shape[-2:]
+            K2, N_inner = b.shape[-2:]
+
+            a_bc = np.broadcast_to(a, batch_shape + (M_inner, K_inner))
+            b_bc = np.broadcast_to(b, batch_shape + (K_inner, N_inner))
+
+            B_total = int(np.prod(batch_shape))
+            a_flat = a_bc.reshape(B_total, M_inner, K_inner)
+            b_flat = b_bc.reshape(B_total, K_inner, N_inner)
+
+            out_shape = batch_shape + (M_inner, N_inner)
+            if out is not None and out.shape == tuple(out_shape):
+                res = out
+            else:
+                res = np.empty(out_shape, dtype=np.result_type(a, b))
+
+            res_flat = res.reshape(B_total, M_inner, N_inner)
+
+            max_workers = getattr(executor, '_max_workers', 4)
+            chunk_size = max(1, B_total // max_workers)
+
+            futures = []
+            for i in range(0, B_total, chunk_size):
+                end = min(i + chunk_size, B_total)
+                def _compute(start, end_idx):
+                    for j in range(start, end_idx):
+                        target = res_flat[j]
+                        try:
+                            np.matmul(a_flat[j], b_flat[j], out=target)
+                        except ValueError:
+                            target[:] = np.matmul(a_flat[j], b_flat[j])
+                futures.append(executor.submit(_compute, i, end))
+
+            for f in futures:
+                f.result()
+
+            if out is not None and not np.may_share_memory(res, out):
+                np.copyto(out, res)
+
+            return res
+        except (ValueError, AttributeError):
+            with np.errstate(all='ignore'):
+                return np.matmul(a, b, out=out)
 
     # Heuristic: Parallelize if total work > threshold
     # Increased threshold to 1.5e8 (150M ops) to avoid thread overhead for medium sizes
